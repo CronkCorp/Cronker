@@ -1,5 +1,6 @@
 import { checkModelName, readConfig, writeConfig, type MachineModel } from "./config.js";
 import { checkModelWorks, type CheckOptions } from "./model-check.js";
+import { stamped } from "./stamp.js";
 import type { Programs } from "./preflight.js";
 
 /**
@@ -148,7 +149,7 @@ export async function listModels(options: ModelOptions): Promise<number> {
 export async function removeModel(name: string, options: ModelOptions): Promise<number> {
   const config = await readConfig(options.configPath);
   if (!config.models.some((m) => m.name === name)) {
-    console.error(`No Machine model is called ${name}: \`cronk-runner model list\` shows them.`);
+    stamped((line) => console.error(line))(`No Machine model is called ${name}: \`cronk-runner model list\` shows them.`);
     return 1;
   }
   await writeConfig(options.configPath, { ...config, models: config.models.filter((m) => m.name !== name) });

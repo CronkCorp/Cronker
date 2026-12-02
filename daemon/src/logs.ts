@@ -6,6 +6,7 @@ import { StringDecoder } from "node:string_decoder";
 import { isRunning, readRunRecord, readRunRecords, type RunRecord } from "./history.js";
 import { claudeCode } from "./program.js";
 import { serviceFile, systemdUnitName } from "./service.js";
+import type { Print } from "./stamp.js";
 
 /**
  * `cronk-runner logs`: follows the Machine's Runs in the terminal, from the session JSONL Claude Code writes for each,
@@ -23,8 +24,8 @@ export interface LogsOptions {
   historyDir: string;
   /** The environment Claude Code's config directory is found by. */
   env: NodeJS.ProcessEnv;
-  /** Prints a line of a Run's log. */
-  print: (line: string) => void;
+  /** Prints a line of a Run's log, with when its event happened when the line says (not in `raw`, which prints them as they are). */
+  print: Print;
   /** Prints a line about the following itself, such as a Run starting or ending. */
   note: (line: string) => void;
   /** Prints the JSONL lines as Claude Code or OpenCode wrote them, instead of readable ones. */
@@ -145,6 +146,23 @@ function errorText(error: unknown): string {
   return typeof error.name === "string" ? error.name : "";
 }
 
+/**
+ * When the event on one line of Claude Code's JSONL or OpenCode's events happened: its `timestamp`, an ISO time in
+ * Claude Code's and milliseconds in OpenCode's; nothing when it has none.
+ */
+export function eventTime(line: string): Date | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  const timestamp = isObject(parsed) ? parsed.timestamp : undefined;
+  if (typeof timestamp !== "string" && typeof timestamp !== "number") return undefined;
+  const at = new Date(timestamp);
+  return Number.isNaN(at.getTime()) ? undefined : at;
+}
+
 /** The newest Run whose id is the target, or whose Ticket's key is, ignoring case. */
 export function resolveRun(records: RunRecord[], target: string): RunRecord | undefined {
   const newestFirst = [...records].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
@@ -204,7 +222,8 @@ function follower(options: LogsOptions, prefix: string) {
   const emit = (line: string, record: RunRecord) => {
     if (options.raw) return options.print(line);
     const lines = record.program === "opencode" ? renderOpenCodeLine(line, shownCalls) : renderLine(line);
-    for (const shown of lines) options.print(`${prefix}${shown}`);
+    const at = eventTime(line);
+    for (const shown of lines) options.print(`${prefix}${shown}`, at);
   };
   return {
     /** Reads what the session added; true once the Run has ended and all of it was read. */
@@ -309,7 +328,8 @@ export function daemonLogCommand(
   if (platform === "linux") {
     const unit = serviceFile(platform, home)!;
     if (!exists(unit)) return { problem: `cronk-runner isn't installed as a service here (no ${unit}). ${foreground}` };
-    return { command: "journalctl", args: ["--user", "-u", systemdUnitName, "-n", "200", "-f"] };
+    // The daemon stamps its own lines, so the journal's message alone, without a second time.
+    return { command: "journalctl", args: ["--user", "-u", systemdUnitName, "-n", "200", "-f", "-o", "cat"] };
   }
   return { problem: `cronk-runner runs as a service only on macOS and Linux; this is ${platform}. ${foreground}` };
 }

@@ -177,6 +177,27 @@ describe("following", () => {
     expect(out.notes[0]).toMatch(/^Showing CRONK-12 \(Run 11111111/);
   });
 
+  test("each line comes with when its event happened: Claude Code's ISO timestamp, OpenCode's milliseconds", async () => {
+    const path = await session("s-1");
+    const at = "2026-11-24T10:15:30.000Z";
+    await appendFile(path, `${JSON.stringify({ ...JSON.parse(line("assistant", [{ type: "text", text: "Done." }])), timestamp: at })}\n`);
+    await writeRunRecord(historyDir, record({ transcriptPath: path, endedAt: "2026-11-24T11:00:00.000Z" }));
+    const times: (Date | undefined)[] = [];
+    await followRun("CRONK-12", { historyDir, env: {}, print: (_, when) => times.push(when), note: () => {}, pollMs: 10 });
+    expect(times).toEqual([new Date(at)]);
+
+    const events = join(home, "events.jsonl");
+    const ms = Date.parse(at);
+    await writeFile(events, `${JSON.stringify({ type: "text", timestamp: ms, part: { type: "text", text: "Hi." } })}\n`);
+    await writeRunRecord(
+      historyDir,
+      record({ runId: "o", ticketKey: "CRONK-13", program: "opencode", transcriptPath: events, endedAt: "2026-11-24T11:00:00.000Z" }),
+    );
+    times.length = 0;
+    await followRun("CRONK-13", { historyDir, env: {}, print: (_, when) => times.push(when), note: () => {}, pollMs: 10 });
+    expect(times).toEqual([new Date(ms)]);
+  });
+
   test("--raw prints the JSONL lines as they are", async () => {
     const path = await session("s-1");
     await writeRunRecord(historyDir, record({ transcriptPath: path, endedAt: "2026-11-24T11:00:00.000Z" }));
@@ -260,7 +281,7 @@ test("--daemon follows the service's log: launchd's file on macOS, journalctl on
   });
   expect(daemonLogCommand("linux", "/home/ada", all)).toEqual({
     command: "journalctl",
-    args: ["--user", "-u", "cronk-runner.service", "-n", "200", "-f"],
+    args: ["--user", "-u", "cronk-runner.service", "-n", "200", "-f", "-o", "cat"],
   });
   for (const platform of ["darwin", "linux", "win32"] as const)
     expect(daemonLogCommand(platform, "/home/ada", none)).toEqual({
