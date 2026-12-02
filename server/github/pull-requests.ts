@@ -9,6 +9,7 @@ import { recordAskedMerge } from "../pipeline/pull-request-merging.js";
 import { dropFromQueue, queueDue } from "../pipeline/merge-queue.js";
 import { failingCheckOn, sendBackForFailure } from "../pipeline/sending-back.js";
 import { findTicketRow, keysWritten, ticketNotFound } from "../work/tickets.js";
+import type { CheckRunOnGitHub, StatusOnGitHub } from "./client.js";
 import type { EventHandler } from "./webhooks.js";
 import { literals } from "../literals.js";
 
@@ -419,18 +420,23 @@ function checkRunState(status: string, conclusion: unknown): CheckState {
 
 const statusStates: Record<string, CheckState> = { pending: "pending", success: "passed", failure: "failed", error: "failed" };
 
+/** One check of a commit, as GitHub reports it by a delivery or its API. */
+interface CommitCheck {
+  repositoryId: number;
+  sha: string;
+  kind: "check_run" | "status";
+  name: string;
+  sourceId: number;
+  state: CheckState;
+  stage: number;
+  url: string | null;
+}
+
 /**
- * Keeps one check of a commit, unless Cronk knows a later one of that name: a newer check run
- * or status by GitHub's id, or a later stage of the same check run. Commits of Repositories no
- * Project lists are ignored. The Pull Requests whose latest commit it is are announced, and a
- * failed check sends the Tickets an open one links back to work. A queued one the Merge Queue acts on at once.
+ * Keeps one check of a commit, unless Cronk knows a later one of that name: a newer check run or status by GitHub's
+ * id, or a later stage of the same check run. Says whether it kept it.
  */
-async function recordCheck(
-  context: Context,
-  tx: Tx,
-  check: { repositoryId: number; sha: string; kind: "check_run" | "status"; name: string; sourceId: number; state: CheckState; stage: number; url: string | null },
-): Promise<void> {
-  if (!(await isListed(tx, check.repositoryId))) return;
+async function keepCheck(tx: Tx, check: CommitCheck): Promise<boolean> {
   const { rowCount } = await tx.query(
     `insert into commit_checks (repository_id, sha, kind, name, source_id, state, stage, url)
      values ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -440,7 +446,16 @@ async function recordCheck(
        or (commit_checks.source_id = excluded.source_id and commit_checks.stage <= excluded.stage)`,
     [check.repositoryId, check.sha, check.kind, check.name, check.sourceId, check.state, check.stage, check.url],
   );
-  if (!rowCount) return;
+  return rowCount !== 0;
+}
+
+/**
+ * Keeps one check of a commit, as `keepCheck` does. Commits of Repositories no Project lists are ignored. The Pull Requests whose latest commit it is are announced, and a
+ * failed check sends the Tickets an open one links back to work. A queued one the Merge Queue acts on at once.
+ */
+async function recordCheck(context: Context, tx: Tx, check: CommitCheck): Promise<void> {
+  if (!(await isListed(tx, check.repositoryId))) return;
+  if (!(await keepCheck(tx, check))) return;
   const { rows } = await tx.query<{ id: string; repository: string; number: number; url: string; open: boolean }>(
     `select id, repository_full_name as repository, number, url, state in ('open', 'draft') as open
      from pull_requests where repository_id = $1 and head_sha = $2 order by id`,
@@ -459,6 +474,65 @@ async function recordCheck(
   }
   await announce(context, tx, rows.map((r) => Number(r.id)));
   await queueDue(context, tx, rows.filter((r) => r.open).map((r) => Number(r.id)));
+}
+
+/**
+ * Records the newer latest commit GitHub's API reported for an open Pull Request when Cronk asked about it, with the
+ * check runs and commit statuses GitHub listed on it, as if the push and its checks had been delivered, so Cronk need
+ * not wait for those deliveries to judge it. Only while Cronk still knows `from` as its latest commit, so a delivery
+ * that came first wins; and not when GitHub listed no checks on it while `from` had some, as when they haven't started
+ * yet, which would leave it judged green with none. A failing check sends its Tickets back, and one marked as
+ * conflicting is asked about again, as the push's delivery would. Says whether it recorded it.
+ */
+export async function recordReportedHead(
+  context: Context,
+  tx: Tx,
+  pullRequest: { id: number; repositoryId: number; from: string; to: string },
+  checks: { checkRuns: CheckRunOnGitHub[]; statuses: StatusOnGitHub[] },
+): Promise<boolean> {
+  const { id, repositoryId, from, to } = pullRequest;
+  if (!(await isListed(tx, repositoryId))) return false;
+  const { rows } = await tx.query<{ repository: string; number: number; url: string; conflicted: boolean }>(
+    `select repository_full_name as repository, number, url, conflict_sha is not null as conflicted
+     from pull_requests where id = $1 and head_sha = $2 and state in ('open', 'draft') for update`,
+    [id, from],
+  );
+  const known = rows[0];
+  if (!known) return false;
+  const kept: CommitCheck[] = [
+    ...checks.checkRuns.map((run) => ({
+      repositoryId,
+      sha: to,
+      kind: "check_run" as const,
+      name: run.name,
+      sourceId: run.id,
+      state: checkRunState(run.status, run.conclusion),
+      stage: checkRunStages[run.status] ?? 0,
+      url: run.html_url ?? null,
+    })),
+    ...checks.statuses.flatMap((status) => {
+      const state = statusStates[status.state];
+      return state
+        ? [{ repositoryId, sha: to, kind: "status" as const, name: status.context, sourceId: status.id, state, stage: 0, url: status.target_url ?? null }]
+        : [];
+    }),
+  ];
+  if (kept.length === 0) {
+    const { rowCount } = await tx.query(
+      `select from commit_checks where repository_id = $1 and sha = $2
+       union all select from commit_check_suites where repository_id = $1 and sha = $2 limit 1`,
+      [repositoryId, from],
+    );
+    if (rowCount !== 0) return false;
+  }
+  await tx.query("update pull_requests set head_sha = $2 where id = $1", [id, to]);
+  for (const check of kept) await keepCheck(tx, check);
+  const failed = await failingCheckOn(tx, repositoryId, to);
+  if (failed) await sendBackForFailure(context, tx, { id, repository: known.repository, number: known.number, url: known.url }, failed);
+  // A push may resolve the conflict, and GitHub says nothing when it does, so Cronk asks.
+  if (known.conflicted) await checkAfterPush(context, tx, id);
+  await announce(context, tx, [id]);
+  return true;
 }
 
 /** GitHub's `check_run` event: a check run on a commit was created, progressed or completed. */

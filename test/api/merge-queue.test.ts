@@ -347,6 +347,85 @@ describe("the queue pass", () => {
   });
 });
 
+describe("a head GitHub reports newer than Cronk knows, no delivery of its push arriving", () => {
+  const checkRun = (conclusion: string | null) => ({
+    id: 2000,
+    name: "test",
+    status: conclusion === null ? "in_progress" : "completed",
+    conclusion,
+    html_url: null,
+  });
+  const pullRequestsOf = async (ada: As, ticketId: string) =>
+    (await ok("GET", `/api/tickets/${ticketId}/pull-requests`, ada)) as { sha?: string; checks: { name: string; state: string }[] }[];
+
+  test("is recorded with the checks GitHub lists on it, and merges on a later pass once they are green", async () => {
+    const { ada, inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", {
+      checkRuns: [checkRun("success")],
+      statuses: [{ id: 3000, context: "deploy", state: "success" }],
+    });
+
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect((await pullRequestsOf(ada, ticket.id))[0]!.checks).toEqual([
+      { name: "deploy", state: "passed", url: null },
+      { name: "test", state: "passed", url: null },
+    ]);
+
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges.map(({ number, sha }) => [number, sha])).toEqual([[101, "c101b"]]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Done"), verification: "verified", queue: null });
+  });
+
+  test("with a check still running on it, waits", async () => {
+    const { inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", { checkRuns: [checkRun(null)] });
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+  });
+
+  test("with a failing check on it, sends the Ticket back, unmerged", async () => {
+    const { inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", { checkRuns: [checkRun("failure")] });
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("In Review"), queue: null });
+  });
+
+  test("with no checks listed on it yet, where the old one had some, isn't recorded, so it waits for GitHub's deliveries", async () => {
+    const { ada, inReview, merge, read, status } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect((await pullRequestsOf(ada, ticket.id))[0]!.checks).toEqual([{ name: "test", state: "passed", url: null }]);
+  });
+});
+
 describe("leaving the queue", () => {
   test("Remove from queue sends the Ticket back to In Review, the next one moving up", async () => {
     const { ada, inReview, merge, read, status, user } = await queueSetting();

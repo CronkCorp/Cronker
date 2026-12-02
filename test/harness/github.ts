@@ -116,6 +116,12 @@ export interface StandInPullRequest {
   mergeCommit: string | null;
 }
 
+/** The checks GitHub's API lists on a commit, apart from the webhook deliveries a test sends about them. */
+export interface StandInCommitChecks {
+  checkRuns: { id: number; name: string; status: string; conclusion: string | null; html_url?: string | null }[];
+  statuses: { id: number; context: string; state: string; target_url?: string | null }[];
+}
+
 /** A branch update GitHub made at the App's request, moving a Pull Request's head to a new commit. */
 export interface StandInBranchUpdate {
   /** `owner/name`. */
@@ -241,6 +247,8 @@ export interface StandInGitHub {
   tokensIssued: IssuedToken[];
   /** Adds, or changes, a Pull Request of the repository as GitHub's API answers about it; open and mergeable by default. */
   pullRequest(repository: StandInRepository, number: number, fields?: Partial<Omit<StandInPullRequest, "repository" | "number">>): StandInPullRequest;
+  /** Sets the check runs and commit statuses GitHub's API lists on a commit of the repository; none by default. */
+  commitChecks(repository: StandInRepository, sha: string, checks: Partial<StandInCommitChecks>): void;
   /**
    * Files an issue in the repository, numbered after the last, as GitHub's issues list answers about it: open, with
    * no Labels and created now, unless `fields` say otherwise.
@@ -388,6 +396,7 @@ export async function startStandInGitHub(clock: Clock): Promise<StandInGitHub> {
   const installationTokens = new Map<string, IssuedToken>();
   let refuseRedelivery = false;
   const pullRequests = new Map<string, StandInPullRequest>();
+  const commitChecks = new Map<string, StandInCommitChecks>();
   type Limit = { until: Date; status: 403 | 429; header: "reset" | "retry-after"; only?: "comments" };
   let issuesLimit: Limit | undefined;
   let linksLimit: Limit | undefined;
@@ -455,6 +464,9 @@ export async function startStandInGitHub(clock: Clock): Promise<StandInGitHub> {
       Object.assign(pullRequest, fields);
       pullRequests.set(key, pullRequest);
       return pullRequest;
+    },
+    commitChecks(repository, sha, checks) {
+      commitChecks.set(`${repository.id}@${sha}`, { checkRuns: checks.checkRuns ?? [], statuses: checks.statuses ?? [] });
     },
     issue(repository, fields = {}) {
       const number = github.issues.filter((i) => i.repository === repository).length + 1;
@@ -948,6 +960,23 @@ export async function startStandInGitHub(clock: Clock): Promise<StandInGitHub> {
         })),
         link ? { link } : {},
       );
+    }
+
+    // API: the check runs and commit statuses on a commit, with a token of an installation that covers its repository.
+    const commitChecksPath = /^\/repos\/([^/]+\/[^/]+)\/commits\/([^/]+)\/(check-runs|statuses)$/.exec(path);
+    if (commitChecksPath && request.method === "GET") {
+      const issued = bearer ? installationTokens.get(bearer) : undefined;
+      const installation = github.installations.find((i) => i.id === issued?.installationId);
+      if (!issued || !installation || issued.expiresAt <= clock.now()) return json(response, 401, { message: "Bad credentials" });
+      const repository = installation.repositories.find((r) => r.fullName.toLowerCase() === decodeURIComponent(commitChecksPath[1]!).toLowerCase());
+      if (!repository) return json(response, 404, { message: "Not Found" });
+      const checks = commitChecks.get(`${repository.id}@${decodeURIComponent(commitChecksPath[2]!)}`) ?? { checkRuns: [], statuses: [] };
+      if (commitChecksPath[3] === "statuses") {
+        const { items, link } = page(url, checks.statuses.map((s) => ({ target_url: null, ...s })));
+        return json(response, 200, items, link ? { link } : {});
+      }
+      const { items, link } = page(url, checks.checkRuns.map((r) => ({ html_url: null, ...r })));
+      return json(response, 200, { total_count: checks.checkRuns.length, check_runs: items }, link ? { link } : {});
     }
 
     // API: a Pull Request, merging it and updating its branch, with a token of an installation that covers its repository.
