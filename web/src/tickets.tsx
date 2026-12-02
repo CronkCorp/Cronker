@@ -854,7 +854,9 @@ function RunCard({
 function queueLine(queue: NonNullable<TicketSummary["queue"]>): string {
   switch (queue.state) {
     case "queued":
-      return "Cronk merges it once it reaches the front and is clean and green.";
+      return queue.reason
+        ? `It is #${queue.position} in queue, not merging yet: ${queue.reason}.`
+        : "Cronk merges it once it reaches the front and is clean and green.";
     case "merging":
       return "Cronk is merging it now.";
     case "updating-branch":
@@ -862,9 +864,12 @@ function queueLine(queue: NonNullable<TicketSummary["queue"]>): string {
     case "resolving-conflict":
       return "It conflicts with its base branch, so it stepped aside while a Merge Run resolves the conflict; the queue moves on meanwhile.";
     case "waiting-for-checks":
-      return queue.position === null
-        ? "Its conflict was resolved: it rejoins the queue at the front once the new commit's checks are green."
-        : "Cronk updated its branch and merges it once the new commit's checks are green.";
+      return (
+        (queue.position === null
+          ? "Its conflict was resolved: it rejoins the queue at the front once the new commit's checks are green"
+          : "Cronk updated its branch and merges it once the new commit's checks are green") +
+        (queue.reason?.startsWith("checks pending") ? `; ${queue.reason}.` : ".")
+      );
   }
 }
 

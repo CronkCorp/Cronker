@@ -318,7 +318,12 @@ describe("the queue pass", () => {
     await cronk.checkQueue();
 
     expect(cronk.github.merges).toEqual([]);
-    expect(await read(pending.ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect(await read(pending.ticket.id)).toMatchObject({
+      statusId: status("Merge"),
+      queue: { position: 1, state: "queued", reason: "checks pending on c101" },
+    });
+    // Only the head says why; the one behind it waits its turn.
+    expect(await read(behind.ticket.id)).toMatchObject({ queue: { position: 2, reason: null } });
 
     await deliver(cronker, "check_run", {
       action: "completed",
@@ -338,12 +343,47 @@ describe("the queue pass", () => {
     await cronk.checkQueue();
 
     expect(cronk.github.merges).toEqual([]);
-    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect(await read(ticket.id)).toMatchObject({
+      statusId: status("Merge"),
+      queue: { position: 1, state: "queued", reason: "waiting for GitHub to compute mergeability" },
+    });
 
     onGitHub.mergeable = true;
     await cronk.checkQueue();
 
-    expect(await read(ticket.id)).toMatchObject({ statusId: status("Done"), verification: "verified" });
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Done"), verification: "verified", queue: null });
+  });
+
+  test("why a head waits goes once a new head commit arrives, and the pass says why anew", async () => {
+    const { inReview, merge, read, deliver, cronker } = await queueSetting();
+    const { ticket, pullRequest, onGitHub } = await inReview();
+    onGitHub.mergeable = null;
+    await merge(ticket.id);
+    await cronk.checkQueue();
+    expect(await read(ticket.id)).toMatchObject({ queue: { reason: "waiting for GitHub to compute mergeability" } });
+
+    await deliver(cronker, "pull_request", {
+      action: "synchronize",
+      pull_request: { ...pullRequest, head: { ...pullRequest.head, sha: "d101" }, updated_at: "2026-01-01T09:10:00Z" },
+    });
+    await deliver(cronker, "check_run", {
+      action: "created",
+      check_run: { id: 1000, name: "test", head_sha: "d101", status: "in_progress", conclusion: null, html_url: null },
+    });
+
+    // The reason was about c101, so it goes with it, until the pass finds the new commit's checks running.
+    expect(await read(ticket.id)).toMatchObject({ queue: { state: "queued", reason: "checks pending on d101" } });
+  });
+
+  test("an entry being acted on says why from its state", async () => {
+    const { inReview, merge, read } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    onGitHub.behind = true;
+    await merge(ticket.id);
+
+    await cronk.checkQueue();
+
+    expect(await read(ticket.id)).toMatchObject({ queue: { state: "waiting-for-checks", reason: "waiting for checks on the new commit" } });
   });
 });
 

@@ -196,6 +196,12 @@ export const TicketSummary = Type.Object({
           },
         ),
         pullRequestId: Type.Number({ description: "GitHub's id for the queued Pull Request." }),
+        reason: Type.Union([Type.String(), Type.Null()], {
+          description:
+            "Why it isn't merging yet, as its chip shows it, such as `waiting for GitHub to compute mergeability`, " +
+            "`checks pending on <sha>`, `updating branch` or `resolving conflict`; null while it waits its turn or is merging. " +
+            "One about its head commit goes once a new head commit arrives.",
+        }),
         conflict: Type.Union(
           [
             Type.Object({
@@ -336,10 +342,13 @@ const ticketColumnsSql = (reach: Reach) => `tickets.id, tickets.project_id as "p
 /**
  * SQL for the Ticket `alias`'s first entry in the Merge Queue, one Cronk is acting on or that stepped aside if any,
  * with its place among the entries in line whose Pull Requests share its Repository and base branch (none for one that
- * stepped aside), and what last set it aside for a conflict. In line, one Cronk is acting on comes first, then the
+ * stepped aside), why it waits, and what last set it aside for a conflict. In line, one Cronk is acting on comes first, then the
  * others in the order they joined, one that rejoined at the front.
  */
 const queueColumn = (alias: string) => `(select json_build_object('pullRequestId', entry.pull_request_id, 'state', entry.state,
+    'reason', coalesce(case when entry.reason_sha is null or entry.reason_sha = queued_pr.head_sha then entry.reason end,
+      case entry.state when 'updating-branch' then 'updating branch' when 'resolving-conflict' then 'resolving conflict'
+        when 'waiting-for-checks' then 'waiting for checks on the new commit' end),
     'position', case when entry.aside then null else (select count(*) from merge_queue ahead
       join pull_requests ahead_pr on ahead_pr.id = ahead.pull_request_id
       where ahead_pr.repository_id = queued_pr.repository_id and not ahead.aside

@@ -674,6 +674,8 @@ test("a Ticket with two queued Pull Requests stays in Merge after the first merg
     "merged cronkcorp/cronker#1 CRONK-1: change cronkcorp/cronker, waiting in the Merge Queue for its other Pull Requests",
   );
   await expect(queue).toContainText("#1 in queue");
+  // GitHub hasn't worked out whether the website's can merge: the chip says so.
+  await expect(queue.getByText("Waiting for GitHub to compute mergeability", { exact: true })).toBeVisible();
 
   website.mergeable = true;
   await cronk.checkQueue();
