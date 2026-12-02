@@ -1,6 +1,7 @@
 import type { Context } from "../context.js";
 import { transaction, type Tx } from "../db.js";
 import {
+  checksOnGitHub,
   mergeOnGitHub,
   pullRequestOnGitHub,
   repositoryById,
@@ -9,6 +10,7 @@ import {
   type RepositoryOnGitHub,
 } from "../github/client.js";
 import { installationCovering, tokenFor } from "../github/installations.js";
+import { recordReportedHead } from "../github/pull-requests.js";
 import { throughGitHub } from "../github/status.js";
 import { ApiError } from "../http/errors.js";
 import { endRunFinished } from "../runs/runs.js";
@@ -26,6 +28,8 @@ import { failingCheckOn } from "./sending-back.js";
  * No lock is held while GitHub is asked: Cronk checks its rules and marks the Pull Request as asked for by the actor,
  * asks GitHub, then records the merge. GitHub's own delivery of the merge, arriving first, records it the same way.
  * While GitHub is unavailable (`github/status.ts`) Cronk refuses the merge without asking it, saying when to try again.
+ * A head GitHub reports newer than the one Cronk judged is refused, but recorded with its checks as GitHub lists them,
+ * so a later ask judges it without waiting for GitHub's deliveries.
  */
 
 /** The Outcome a Run that merged finishes with. */
@@ -271,6 +275,17 @@ async function tokenForPullRequest(context: Context, pullRequest: AskedMerge["pu
 }
 
 /**
+ * Records the newer latest commit GitHub reported for the Pull Request, with the checks GitHub lists on it, so the next
+ * ask judges it without waiting for GitHub's deliveries (`recordReportedHead`).
+ */
+async function recordHead(context: Context, token: string, pullRequest: AskedMerge["pullRequest"], sha: string): Promise<void> {
+  const checks = await checksOnGitHub(context.config, token, pullRequest.listedAs, sha);
+  await transaction(context.db, (tx) =>
+    recordReportedHead(context, tx, { id: Number(pullRequest.id), repositoryId: Number(pullRequest.repositoryId), from: pullRequest.sha, to: sha }, checks),
+  );
+}
+
+/**
  * Asks GitHub to merge the Pull Request, refusing, as Cronk's rules say, when GitHub says it can't be merged; returns
  * the merge commit, when GitHub names it.
  */
@@ -283,7 +298,10 @@ async function askGitHub(context: Context, { pullRequest, advice }: AskedMerge, 
   if (!onGitHub || onGitHub.state !== "open" || onGitHub.merged) {
     throw notMergeable(`GitHub doesn't show ${name} open, so it can't be merged.`, advice.readAgain(null));
   }
-  if (onGitHub.head.sha !== pullRequest.sha) throw unknownCommit(name);
+  if (onGitHub.head.sha !== pullRequest.sha) {
+    await recordHead(context, token, pullRequest, onGitHub.head.sha);
+    throw unknownCommit(name);
+  }
   if (onGitHub.mergeable === null) {
     throw new MergeabilityUnknown(`GitHub is still working out whether ${name} can be merged.`);
   }
@@ -307,7 +325,14 @@ async function askGitHub(context: Context, { pullRequest, advice }: AskedMerge, 
     sha: pullRequest.sha,
   });
   if (merged.merged) return merged.sha;
-  if (merged.status === 409) throw unknownCommit(name);
+  if (merged.status === 409) {
+    // The head moved since GitHub answered: what it is now is worth recording all the same.
+    const now = await pullRequestOnGitHub(context.config, token, pullRequest.listedAs, pullRequest.number);
+    if (now && now.state === "open" && !now.merged && now.head.sha !== pullRequest.sha) {
+      await recordHead(context, token, pullRequest, now.head.sha);
+    }
+    throw unknownCommit(name);
+  }
   // Such as branch protection or the Repository's settings, which the work's author can't change.
   throw new GitHubRefusedMerge(
     `GitHub refused to merge ${name}${merged.message ? `: ${merged.message}` : "."}`,

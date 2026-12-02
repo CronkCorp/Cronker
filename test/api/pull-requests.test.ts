@@ -1625,7 +1625,7 @@ describe("Send-back Comments written before they were marked", () => {
     // Creating a Project writes its Steps' Runner.
     await cronk.applyAhead("0095_step_runners.sql");
     // Reading a Ticket reads why a queued head waits.
-    await cronk.applyAhead("0096_merge_queue_reason.sql");
+    await cronk.applyAhead("0097_merge_queue_reason.sql");
     const { workspace, user } = await setUp(cronk);
     const cookie = await signIn(cronk);
     const project = await post(cookie, `/api/workspaces/${workspace.id}/projects`, { name: "Cronker", key: "CRONK" });

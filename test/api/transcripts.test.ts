@@ -531,7 +531,7 @@ describe("a Run's Transcript", () => {
     // Creating a Project writes its Steps' Runner.
     await cronk.applyAhead("0095_step_runners.sql");
     // Reading a Ticket reads why a queued head waits.
-    await cronk.applyAhead("0096_merge_queue_reason.sql");
+    await cronk.applyAhead("0097_merge_queue_reason.sql");
     const { workspace, ada, ticket, agent, status } = await adaWithAgent();
     await ok("PATCH", `/api/tickets/${ticket.id}`, ada, { delegateId: agent.id });
     await ok("PATCH", `/api/tickets/${ticket.id}`, ada, { statusId: status("Triage") });

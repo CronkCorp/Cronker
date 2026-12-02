@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { seconds } from "../harness/clock.js";
 import { addMember, createGitHubApp, setUp, signIn } from "../harness/flows.js";
 import { startCronk, type StartedCronk } from "../harness/start-cronk.js";
+import { repeatLimit } from "../../server/pipeline/merge-queue.js";
 
 // The Merge Queue (ADR 0011): a User's Merge queues a Ticket's Pull Request, and Cronk merges each queue's head in turn.
 
@@ -387,6 +388,85 @@ describe("the queue pass", () => {
   });
 });
 
+describe("a head GitHub reports newer than Cronk knows, no delivery of its push arriving", () => {
+  const checkRun = (conclusion: string | null) => ({
+    id: 2000,
+    name: "test",
+    status: conclusion === null ? "in_progress" : "completed",
+    conclusion,
+    html_url: null,
+  });
+  const pullRequestsOf = async (ada: As, ticketId: string) =>
+    (await ok("GET", `/api/tickets/${ticketId}/pull-requests`, ada)) as { sha?: string; checks: { name: string; state: string }[] }[];
+
+  test("is recorded with the checks GitHub lists on it, and merges on a later pass once they are green", async () => {
+    const { ada, inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", {
+      checkRuns: [checkRun("success")],
+      statuses: [{ id: 3000, context: "deploy", state: "success" }],
+    });
+
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect((await pullRequestsOf(ada, ticket.id))[0]!.checks).toEqual([
+      { name: "deploy", state: "passed", url: null },
+      { name: "test", state: "passed", url: null },
+    ]);
+
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges.map(({ number, sha }) => [number, sha])).toEqual([[101, "c101b"]]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Done"), verification: "verified", queue: null });
+  });
+
+  test("with a check still running on it, waits", async () => {
+    const { inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", { checkRuns: [checkRun(null)] });
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+  });
+
+  test("with a failing check on it, sends the Ticket back, unmerged", async () => {
+    const { inReview, merge, read, status, cronker } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+    cronk.github.commitChecks(cronker, "c101b", { checkRuns: [checkRun("failure")] });
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("In Review"), queue: null });
+  });
+
+  test("with no checks listed on it yet, where the old one had some, isn't recorded, so it waits for GitHub's deliveries", async () => {
+    const { ada, inReview, merge, read, status } = await queueSetting();
+    const { ticket, onGitHub } = await inReview();
+    await merge(ticket.id);
+    onGitHub.headSha = "c101b";
+
+    await cronk.checkQueue();
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges).toEqual([]);
+    expect(await read(ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect((await pullRequestsOf(ada, ticket.id))[0]!.checks).toEqual([{ name: "test", state: "passed", url: null }]);
+  });
+});
+
 describe("leaving the queue", () => {
   test("Remove from queue sends the Ticket back to In Review, the next one moving up", async () => {
     const { ada, inReview, merge, read, status, user } = await queueSetting();
@@ -740,6 +820,96 @@ describe("failures leaving the queue", () => {
     await cronk.checkQueue();
 
     expect(cronk.github.merges.map((m) => m.number)).toEqual([102]);
+  });
+});
+
+describe("a head failing the same way repeatedly", () => {
+  test(`one failing the same way on ${repeatLimit} passes in a row comes to its Assignee with the failure, and the queue moves on`, async () => {
+    const { workspace, user, ada, inReview, merge, read, status, runs } = await queueSetting();
+    const stuck = await inReview();
+    await ok("PATCH", `/api/tickets/${stuck.ticket.id}`, ada, { assigneeId: user.id });
+    const next = await inReview();
+    await merge(stuck.ticket.id);
+    await merge(next.ticket.id);
+    stuck.onGitHub.mergeable = null;
+
+    for (let pass = 1; pass < repeatLimit; pass++) await cronk.checkQueue();
+
+    expect(await read(stuck.ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+    expect(cronk.github.merges).toEqual([]);
+
+    await cronk.checkQueue();
+
+    expect(await read(stuck.ticket.id)).toMatchObject({ statusId: status("In Review"), queue: null });
+    expect(await runs(stuck.ticket.id)).toEqual([]);
+    const { items } = await ok("GET", `/api/workspaces/${workspace.id}/inbox`, ada);
+    expect(items.filter((i: { kind: string }) => i.kind === "needsYou")).toEqual([
+      expect.objectContaining({
+        ticket: expect.objectContaining({ key: "CRONK-1" }),
+        outcome: "needs you",
+        step: { statusId: status("Merge"), name: "Merge" },
+        question:
+          `Merging cronkcorp/cronker#101 failed the same way on ${repeatLimit} passes of the Merge Queue in a row: ` +
+          "“GitHub is still working out whether cronkcorp/cronker#101 can be merged.”, so CRONK-1 left the Merge Queue. " +
+          "Fix what keeps it from merging, then press Merge again, or merge it on GitHub yourself.",
+      }),
+    ]);
+    expect(await read(next.ticket.id)).toMatchObject({ queue: { position: 1 } });
+
+    await cronk.checkQueue();
+
+    expect(cronk.github.merges.map((m) => m.number)).toEqual([102]);
+  });
+
+  test("a commit Cronk hasn't heard of, on every pass, counts too", async () => {
+    const { inReview, merge, read, status } = await queueSetting();
+    const stuck = await inReview();
+    await merge(stuck.ticket.id);
+    stuck.onGitHub.headSha = "c999";
+
+    for (let pass = 0; pass < repeatLimit; pass++) await cronk.checkQueue();
+
+    expect(await read(stuck.ticket.id)).toMatchObject({ statusId: status("In Review"), queue: null });
+    expect(cronk.github.merges).toEqual([]);
+  });
+
+  test("one that merges on the pass after failing one time fewer stays and merges", async () => {
+    const { inReview, merge, read, status } = await queueSetting();
+    const slow = await inReview();
+    await merge(slow.ticket.id);
+    slow.onGitHub.answers = [...Array(repeatLimit - 1).fill(null), true];
+
+    for (let pass = 0; pass < repeatLimit; pass++) await cronk.checkQueue();
+
+    expect(cronk.github.merges.map((m) => m.number)).toEqual([101]);
+    expect(await read(slow.ticket.id)).toMatchObject({ statusId: status("Done") });
+  });
+
+  test("a check still running on many passes isn't a failure: the head waits", async () => {
+    const { inReview, merge, read, status } = await queueSetting();
+    const running = await inReview({ check: null });
+    await merge(running.ticket.id);
+
+    for (let pass = 0; pass < repeatLimit * 2; pass++) await cronk.checkQueue();
+
+    expect(await read(running.ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+  });
+
+  test("a different failure starts the count again", async () => {
+    const { inReview, merge, read, status } = await queueSetting();
+    const stuck = await inReview();
+    await merge(stuck.ticket.id);
+    stuck.onGitHub.mergeable = null;
+    for (let pass = 1; pass < repeatLimit; pass++) await cronk.checkQueue();
+
+    stuck.onGitHub.headSha = "c999";
+    for (let pass = 1; pass < repeatLimit; pass++) await cronk.checkQueue();
+
+    expect(await read(stuck.ticket.id)).toMatchObject({ statusId: status("Merge"), queue: { position: 1, state: "queued" } });
+
+    await cronk.checkQueue();
+
+    expect(await read(stuck.ticket.id)).toMatchObject({ statusId: status("In Review"), queue: null });
   });
 });
 

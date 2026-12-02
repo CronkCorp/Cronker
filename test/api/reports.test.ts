@@ -106,7 +106,7 @@ async function runningRun(options: StartCronkOptions = {}) {
     // Creating a Project writes its Steps' Runner.
     await cronk.applyAhead("0095_step_runners.sql");
     // Reading a Ticket reads why a queued head waits.
-    await cronk.applyAhead("0096_merge_queue_reason.sql");
+    await cronk.applyAhead("0097_merge_queue_reason.sql");
   }
   const { user, workspace } = await setUp(cronk);
   const ada = { cookie: await signIn(cronk) };
