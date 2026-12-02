@@ -27,6 +27,7 @@ import {
 import { failingCheckOn, sendBackForFailure, type Failure } from "./sending-back.js";
 import { startRunIfNeeded } from "../runs/runs.js";
 import { ticketRunner } from "../runs/waiting.js";
+import { isGitHubOutage } from "../github/status.js";
 import { insertComment } from "../work/comment-writes.js";
 
 /**
@@ -67,6 +68,11 @@ import { insertComment } from "../work/comment-writes.js";
  * Implement by the Merge Step's Outcome sending it back, which then counts as no round. Each entry steps aside at most
  * 3 times: a fourth conflict, a Ticket with no Delegate to resolve it, or a Merge Step without *resolved*, hands the
  * Ticket to its Assignee by the Merge Step's *needs you* Outcome with Cronk's Question, not as a round.
+ *
+ * A head that fails the same way, by code and message, on `repeatLimit` passes in a row, for what no rule above
+ * handles (GitHub still working out whether it can be merged, a commit Cronk hasn't heard of, a draft), leaves the
+ * queue the same way, Cronk's Question quoting the failure (`noteFailure`), so the queue moves on rather than retrying
+ * it forever. A check still running isn't a failure; it, any other failure and any progress restart the count.
  */
 
 const rules = {
@@ -284,6 +290,9 @@ export type QueueState = "queued" | "merging" | "updating-branch" | "resolving-c
 /** How many times an entry steps aside for a conflict before its Ticket comes to its Assignee instead. */
 export const conflictCap = 3;
 
+/** How many passes in a row a head may fail the same way before its Ticket comes to its Assignee instead. */
+export const repeatLimit = 5;
+
 /**
  * The Merge Step's Outcome a Run resolving a conflict finishes with once it pushed a resolution: the one, neither the
  * default nor *needs you* nor *backported*, that leaves the Ticket in the Merge Status, as the default Merge Step's
@@ -442,6 +451,7 @@ async function mergerOf(
  * Cronk's rules hold it until they are green.
  */
 async function mergeHead(context: Context, head: Head): Promise<void> {
+  let failed: ApiError | undefined;
   const asked = await transaction(context.db, async (tx): Promise<{ asked: AskedMerge; from: QueueState } | null> => {
     const { rows: tickets } = await tx.query<{ id: string; projectId: string; workspaceId: string; key: string }>(
       `select tickets.id, tickets.project_id as "projectId", tickets.workspace_id as "workspaceId",
@@ -481,8 +491,14 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
       });
     } catch (error) {
       if (!(error instanceof ApiError)) throw error;
+      // A check still running is no failure: the head waits for it, however long it takes.
+      if (error.code === "checks_pending") {
+        await resetFailures(tx, head);
+        return null;
+      }
       // A failure Cronk knows sends the head back, even one that sent it back before on the same commit.
       const failure = await failureOf(tx, pullRequest, error.code);
+      if (!failure) failed = error;
       if (failure) {
         const failed = { id: Number(pullRequest.id), repository: pullRequest.repository, number: pullRequest.number, url: pullRequest.url };
         if (await sendBackForFailure(context, tx, failed, failure, { ticketId: ticket.id, again: true })) {
@@ -494,6 +510,7 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
     await setState(context, tx, head, "merging", [entry.state]);
     return { asked, from: entry.state };
   });
+  if (failed) return noteFailure(context, head, failed);
   if (!asked) return;
   try {
     // The merge takes its entry out of the queue, completing the Ticket when it was its last; whatever kept the entry
@@ -505,7 +522,47 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
     if (error instanceof ConflictingPullRequest) await stepAside(context, head, asked.asked, error);
     else if (error instanceof GitHubRefusedMerge) await handOver(context, head, error);
     else if (!(error instanceof ApiError)) throw error;
+    // Such as GitHub still working out whether it can be merged, or a commit Cronk hasn't heard of.
+    else if (!isGitHubOutage(error)) await noteFailure(context, head, error);
   }
+}
+
+/**
+ * Counts a failure of the head no rule of the queue handles: one the same as the last, by code and message, adds one
+ * to the count, any other starts it again. At `repeatLimit` the Ticket comes to its Assignee by the Merge Step's
+ * *needs you* Outcome, Cronk's Question quoting the failure, which takes it out of the queue so the next head moves up.
+ */
+async function noteFailure(context: Context, head: Head, error: ApiError): Promise<void> {
+  await transaction(context.db, async (tx) => {
+    const locked = await lockHead(tx, head);
+    if (!locked) return;
+    const { rows } = await tx.query<{ count: number }>(
+      `update merge_queue set
+         failure_count = case when failure_code = $2 and failure_message = $3 then failure_count + 1 else 1 end,
+         failure_code = $2, failure_message = $3
+       where pull_request_id = $1 returning failure_count as count`,
+      [head.pullRequestId, error.code, error.message],
+    );
+    if ((rows[0]?.count ?? 0) < repeatLimit) return;
+    const { ticket, entry, status } = locked;
+    await askAssignee(
+      context,
+      tx,
+      ticket,
+      status,
+      `Merging ${entry.repository}#${entry.number} failed the same way on ${repeatLimit} passes of the Merge Queue in a row: ` +
+        `“${error.message}”, so ${ticket.key} left the Merge Queue. ` +
+        "Fix what keeps it from merging, then press Merge again, or merge it on GitHub yourself.",
+    );
+  });
+}
+
+/** Starts the head's count of failures in a row again, as progress or a check still running does. */
+async function resetFailures(tx: Tx, head: Pick<Head, "pullRequestId">): Promise<void> {
+  await tx.query(
+    "update merge_queue set failure_count = 0, failure_code = null, failure_message = null where pull_request_id = $1 and failure_count <> 0",
+    [head.pullRequestId],
+  );
 }
 
 /**
@@ -514,7 +571,11 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
  * meanwhile, goes back to waiting for a later pass.
  */
 async function updateHead(context: Context, head: Head, asked: AskedMerge): Promise<void> {
-  if (!(await transaction(context.db, (tx) => setState(context, tx, head, "updating-branch", ["merging"])))) return;
+  const updating = await transaction(context.db, async (tx) => {
+    await resetFailures(tx, head);
+    return setState(context, tx, head, "updating-branch", ["merging"]);
+  });
+  if (!updating) return;
   let updated = false;
   try {
     updated = await updateBranch(context, asked);
@@ -681,6 +742,7 @@ async function stepAside(context: Context, head: Head, asked: AskedMerge, confli
     const now = context.clock.now();
     await tx.query(
       `update merge_queue set state = 'resolving-conflict', aside = true, conflict_count = conflict_count + 1,
+         failure_count = 0, failure_code = null, failure_message = null,
          conflict_merged_pull_request_id = $2, conflict_base_sha = $3, conflict_at = $4, updated_from_sha = $5
        where pull_request_id = $1`,
       [head.pullRequestId, merge?.id ?? null, conflict.base.sha, now, asked.pullRequest.sha],
@@ -740,6 +802,7 @@ async function rejoin(context: Context, entry: Head): Promise<void> {
     // At the front: ahead of every entry waiting in its queue, behind none but one Cronk is acting on, which sorts first.
     await tx.query(
       `update merge_queue set aside = false, state = 'queued', updated_from_sha = null,
+         failure_count = 0, failure_code = null, failure_message = null,
          seq = coalesce((select min(other.seq) - 1 from merge_queue other join pull_requests other_pr on other_pr.id = other.pull_request_id
            where other.pull_request_id <> $1 and not other.aside and other.state = 'queued'
              and other_pr.repository_id = $2 and coalesce(other_pr.base_branch, '') = coalesce($3, '')), seq)
