@@ -268,6 +268,43 @@ export async function pullRequestOnGitHub(
   return jsonOf<PullRequestOnGitHub>(response, "The Pull Request");
 }
 
+/** A check run on a commit, as GitHub's API lists it. */
+export interface CheckRunOnGitHub {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  html_url: string | null;
+}
+
+/** A commit status on a commit, as GitHub's API lists it. */
+export interface StatusOnGitHub {
+  id: number;
+  context: string;
+  state: string;
+  target_url: string | null;
+}
+
+/**
+ * The check runs and commit statuses on a commit of a repository, by `owner/name`, as an installation covering it sees
+ * them now, every one of each, newest status first as GitHub lists them.
+ */
+export async function checksOnGitHub(
+  { github }: Config,
+  token: string,
+  fullName: string,
+  sha: string,
+): Promise<{ checkRuns: CheckRunOnGitHub[]; statuses: StatusOnGitHub[] }> {
+  const commitPath = `${repoPath(fullName)}/commits/${encodeURIComponent(sha)}`;
+  const checkRuns = await allPages(under(github.apiUrl, `${commitPath}/check-runs`), token, "The commit's check runs", (body) =>
+    (body as { check_runs?: CheckRunOnGitHub[] }).check_runs ?? [],
+  );
+  const statuses = await allPages(under(github.apiUrl, `${commitPath}/statuses`), token, "The commit's statuses", (body) =>
+    Array.isArray(body) ? (body as StatusOnGitHub[]) : [],
+  );
+  return { checkRuns, statuses };
+}
+
 export type MergeMethod = "merge" | "squash" | "rebase";
 
 /**
