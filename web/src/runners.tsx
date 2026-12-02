@@ -224,6 +224,7 @@ function RunnerSettings({
   const projectName = (id: string | null) =>
     id === null ? "All Projects" : (projects.find((p) => p.id === id)?.name ?? "A Project you no longer see");
   const pausedUntil = runner.pausedUntil ? new Date(runner.pausedUntil) : null;
+  const tryNow = useSave();
   const offlineSince = runner.offlineSince ? new Date(runner.offlineSince) : null;
 
   return (
@@ -273,6 +274,17 @@ function RunnerSettings({
             </time>
             . Tickets waiting for it start once it resumes.
           </p>
+          <Actions>
+            <Button
+              disabled={tryNow.busy}
+              onClick={() => tryNow.save(async () => onChanged(await api.tryRunnerNow(runner.id)))}
+            >
+              {tryNow.busy ? "Trying…" : "Try now"}
+            </Button>
+            {/* Resumed, the banner goes; still limited, it stays with the new time. */}
+            <Saved shown={tryNow.saved}>Still rate limited.</Saved>
+          </Actions>
+          <FormError error={tryNow.error} />
         </Banner>
       )}
       {offlineSince && (

@@ -548,6 +548,36 @@ describe("rate limits", () => {
     expect((await ok("GET", `/api/tickets/${ticket.id}`, ada)).waiting).toBe("runnerPaused");
   });
 
+  test("Try now resumes a paused Runner at once: its next waiting Ticket fires, and a 429 pauses it again", async () => {
+    const { ada, ticket, runner, agent, status } = await adaWithSubscriptionRunner();
+    cronk.claude.rateLimitNext("3600");
+    await ok("PATCH", `/api/tickets/${ticket.id}`, ada, { delegateId: agent.id, statusId: status("Triage") });
+    expect((await ok("GET", "/api/runners", ada))[0].pausedUntil).toBe("2026-01-01T10:00:00.000Z");
+
+    // Still rate limited: the fire meets a 429 again, and the queue pauses from now.
+    cronk.clock.advance(60_000);
+    cronk.claude.rateLimitNext("600");
+    const stillLimited = await ok("POST", `/api/runners/${runner.id}/try-now`, ada);
+    expect(cronk.claude.fires).toHaveLength(2);
+    expect(stillLimited.pausedUntil).toBe("2026-01-01T09:11:00.000Z");
+    expect((await ok("GET", `/api/tickets/${ticket.id}`, ada)).waiting).toBe("runnerPaused");
+
+    // The limit lifted: the Ticket starts, and the Runner is no longer paused.
+    const resumed = await ok("POST", `/api/runners/${runner.id}/try-now`, ada);
+    expect(cronk.claude.fires).toHaveLength(3);
+    expect(resumed.pausedUntil).toBeNull();
+    expect((await runsOf(ticket.id, ada)).map((r: { state: string }) => r.state)).toEqual(["running"]);
+  });
+
+  test("Try now on a Runner that isn't paused fires nothing new, and another User's Runner is not found", async () => {
+    const { workspace, ada, runner } = await adaWithSubscriptionRunner();
+    expect((await ok("POST", `/api/runners/${runner.id}/try-now`, ada)).pausedUntil).toBeNull();
+    expect(cronk.claude.fires).toHaveLength(0);
+
+    const bea = await addMember(cronk, ada.cookie, workspace.id, "bea@example.com");
+    expect((await call("POST", `/api/runners/${runner.id}/try-now`, { cookie: bea.cookie })).status).toBe(404);
+  });
+
   test("a Run of the Runner ending while it is paused starts no waiting Ticket", async () => {
     const { ada, project, ticket, agent, agentToken, status } = await adaWithSubscriptionRunner();
     const second = await ok("POST", `/api/projects/${project.id}/tickets`, ada, { title: "Second" });

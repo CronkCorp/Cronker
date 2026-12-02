@@ -382,6 +382,7 @@ export const api = {
   unpairMachine: (id: string) => call<void>("DELETE", `/api/machines/${encodeURIComponent(id)}`),
   saveWebhookSecret: (id: string, secret: string) => call<Runner>("PUT", `${runner(id)}/webhook-secret`, { secret } satisfies WebhookSecret),
   forgetWebhookSecret: (id: string) => call<Runner>("DELETE", `${runner(id)}/webhook-secret`),
+  tryRunnerNow: (id: string) => call<Runner>("POST", `${runner(id)}/try-now`),
   saveTrigger: (runnerId: string, input: TriggerSave) =>
     call<Runner>("POST", `${runner(runnerId)}/triggers`, input),
   pasteTriggerToken: (runnerId: string, triggerId: string, token: string) =>

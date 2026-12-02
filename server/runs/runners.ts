@@ -500,6 +500,24 @@ export async function removeRunner(context: Context, userId: string, runnerId: s
   });
 }
 
+/**
+ * Resumes one of the User's own rate-limited Runners now rather than at its pause's end, and gives its free slots to its
+ * waiting Tickets before answering, so the answer shows whether the service still rate limits it: a start meeting the
+ * limit again pauses it anew, from the time the service gives. A Runner that isn't paused only has its free slots given out.
+ */
+export async function tryRunnerNow(context: Context, userId: string, runnerId: string): Promise<RunnerRecord> {
+  if (!(await findRunner(context, userId, runnerId))) throw noSuchRunner();
+  await transaction(context.db, async (tx) => {
+    const { rowCount } = await tx.query(
+      "update runners set paused_until = null where id = $1 and owner_id = $2 and paused_until is not null",
+      [runnerId, userId],
+    );
+    if (rowCount) context.live.publishToOwner(tx, userId, { type: "runner.changed", runnerId });
+  });
+  await startWaitingRuns(context, runnerId);
+  return (await findRunner(context, userId, runnerId))!;
+}
+
 /** A `managed_agents` Runner's budget per Run, in US cents, as the API takes it; null for none. */
 export const BudgetPerRun = Type.Union(
   [

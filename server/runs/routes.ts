@@ -22,6 +22,7 @@ import {
   runnersOf,
   saveTrigger,
   saveWebhookSecret,
+  tryRunnerNow,
   updateRunner,
   RunnerCreate,
   RunnerEdit,
@@ -427,6 +428,27 @@ export function runRoutes(context: Context): FastifyPluginAsyncTypebox {
       async (request) => {
         const user = await requireUser(context, request);
         return saveWebhookSecret(context, user.id, request.params.runnerId, request.body.secret);
+      },
+    );
+
+    app.post(
+      "/api/runners/:runnerId/try-now",
+      {
+        schema: {
+          tags: ["Runs"],
+          summary: "Resume your rate-limited Runner now, to see whether it is still rate limited",
+          description:
+            "Clears the Runner's pause and gives its free slots to its waiting Tickets, highest Priority first, before " +
+            "answering. If the service still rate limits it, the start meets the limit again and the Runner answered is " +
+            "paused anew, until the time the service gives; otherwise its waiting Tickets start. On a Runner that isn't " +
+            "paused it only gives out its free slots. Another User's Runner answers as not found.",
+          params: Type.Object({ runnerId: Type.String() }),
+          response: { 200: RunnerRecord, 401: ErrorBody, 403: ErrorBody, 404: ErrorBody },
+        },
+      },
+      async (request) => {
+        const user = await requireUser(context, request);
+        return tryRunnerNow(context, user.id, request.params.runnerId);
       },
     );
 
