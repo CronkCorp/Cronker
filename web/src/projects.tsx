@@ -594,8 +594,18 @@ function People({ ticket, members, agents }: { ticket: TicketSummary; members: M
  * A queued Ticket's place in the Merge Queue: *#2 in queue*; *Updating branch* while GitHub brings its branch, behind its
  * base branch, up to date, then *Waiting for checks* on the new commit; *Resolving conflict* while, stepped aside for
  * a conflict, a Merge Run resolves it, then *Waiting for checks* on the resolution; or *Merging* while Cronk merges it.
+ * A head waiting in line that the queue pass left waiting shows the reason instead, such as *Waiting for GitHub to
+ * compute mergeability* or *Checks pending on 1a2b3c4*.
  */
 export function QueueChip({ queue }: { queue: NonNullable<TicketSummary["queue"]> }) {
+  // A head waiting in line shows why it isn't merging yet, such as *Checks pending on 1a2b3c4*, its place on hover.
+  if (queue.state === "queued" && queue.reason) {
+    return (
+      <Chip tone="info" title={`#${queue.position} in queue: ${queue.reason}`}>
+        {capitalized(queue.reason)}
+      </Chip>
+    );
+  }
   switch (queue.state) {
     case "merging":
       return <Chip tone="ok">Merging</Chip>;
@@ -609,6 +619,8 @@ export function QueueChip({ queue }: { queue: NonNullable<TicketSummary["queue"]
       return <Chip tone="info">#{queue.position} in queue</Chip>;
   }
 }
+
+const capitalized = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
 /** A *Conflicts with `<base>`* marker for each base branch the Ticket's open Pull Requests conflict with. */
 function ConflictChips({ ticket }: { ticket: TicketSummary }) {

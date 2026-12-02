@@ -16,6 +16,7 @@ import {
   GitHubRefusedMerge,
   linkedPullRequest,
   mergeAsAsked,
+  MergeabilityUnknown,
   pendingCheckOn,
   updateBranch,
   type AskedMerge,
@@ -316,7 +317,7 @@ export async function resolvingConflict(tx: Tx, ticketId: string): Promise<boole
  */
 export async function conflictResolved(context: Context, tx: Tx, ticket: { id: string; workspaceId: string; projectId: string }): Promise<boolean> {
   const { rowCount } = await tx.query(
-    "update merge_queue set state = 'waiting-for-checks' where ticket_id = $1 and state = 'resolving-conflict'",
+    "update merge_queue set state = 'waiting-for-checks', reason = null, reason_sha = null where ticket_id = $1 and state = 'resolving-conflict'",
     [ticket.id],
   );
   if (rowCount) context.live.publish(tx, ticket.workspaceId, { type: "ticket.changed", projectId: ticket.projectId, ticketId: ticket.id });
@@ -403,10 +404,44 @@ async function hasChecks(tx: Tx, repositoryId: string, sha: string): Promise<boo
   return rowCount !== 0;
 }
 
-/** Sets the entry's state, if it is still in one of `from`, telling its Workspace. */
+/**
+ * Why a head waits rather than merging, as the pass found it: the text its chip shows and `read_ticket` gives, and the
+ * head commit it is about, if any, so that a new head commit hides it. The states that say why on their own, such as
+ * *updating branch*, need none (`queueColumn` in `work/tickets.ts`).
+ */
+interface WaitReason {
+  text: string;
+  sha: string | null;
+}
+
+const shortSha = (sha: string) => sha.slice(0, 7);
+
+/** The reasons the pass leaves a head waiting for, by what GitHub or its checks still owe. */
+const waitReasons = {
+  mergeability: (sha: string): WaitReason => ({ text: "waiting for GitHub to compute mergeability", sha }),
+  checksPending: (sha: string): WaitReason => ({ text: `checks pending on ${shortSha(sha)}`, sha }),
+  unknownCommit: (sha: string): WaitReason => ({ text: "waiting for GitHub to report its new head commit", sha }),
+};
+
+/** Records why the entry, still in one of `from`, waits, or clears it with null, telling its Workspace when it changed. */
+async function setReason(context: Context, tx: Tx, head: Pick<Head, "pullRequestId" | "ticketId">, reason: WaitReason | null, from: QueueState[]): Promise<void> {
+  const { rows } = await tx.query<{ workspaceId: string; projectId: string }>(
+    `update merge_queue set reason = $2, reason_sha = $3
+     from tickets where merge_queue.pull_request_id = $1 and merge_queue.state = any($4::text[]) and tickets.id = merge_queue.ticket_id
+       and (merge_queue.reason, merge_queue.reason_sha) is distinct from ($2, $3)
+     returning tickets.workspace_id as "workspaceId", tickets.project_id as "projectId"`,
+    [head.pullRequestId, reason?.text ?? null, reason?.sha ?? null, from],
+  );
+  for (const { workspaceId, projectId } of rows) {
+    context.live.publish(tx, workspaceId, { type: "ticket.changed", projectId, ticketId: head.ticketId });
+  }
+}
+
+/** Sets the entry's state, if it is still in one of `from`, telling its Workspace; the reason it waited for goes. */
 async function setState(context: Context, tx: Tx, head: Head, to: QueueState, from: QueueState[], updatedFrom?: string): Promise<boolean> {
   const { rows } = await tx.query<{ workspaceId: string; projectId: string }>(
-    `update merge_queue set state = $2, updated_from_sha = case when $4::text is null then updated_from_sha else $4 end
+    `update merge_queue set state = $2, updated_from_sha = case when $4::text is null then updated_from_sha else $4 end,
+       reason = null, reason_sha = null
      from tickets where merge_queue.pull_request_id = $1 and merge_queue.state = any($3::text[]) and tickets.id = merge_queue.ticket_id
      returning tickets.workspace_id as "workspaceId", tickets.project_id as "projectId"`,
     [head.pullRequestId, to, from, updatedFrom ?? null],
@@ -477,6 +512,7 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
       if (pullRequest.sha === entry.updatedFrom) return null;
       // Nor any check on it yet, where the old one had some.
       if ((await hasChecks(tx, pullRequest.repositoryId, entry.updatedFrom)) && !(await hasChecks(tx, pullRequest.repositoryId, pullRequest.sha))) {
+        await setReason(context, tx, head, waitReasons.checksPending(pullRequest.sha), [entry.state]);
         return null;
       }
     }
@@ -494,6 +530,7 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
       // A check still running is no failure: the head waits for it, however long it takes.
       if (error.code === "checks_pending") {
         await resetFailures(tx, head);
+        await setReason(context, tx, head, waitReasons.checksPending(pullRequest.sha), [entry.state]);
         return null;
       }
       // A failure Cronk knows sends the head back, even one that sent it back before on the same commit.
@@ -518,7 +555,17 @@ async function mergeHead(context: Context, head: Head): Promise<void> {
     await mergeAsAsked(context, asked.asked, (tx) => dropFromQueue(context, tx, Number(head.pullRequestId)), { refuseBehind: true });
   } catch (error) {
     if (error instanceof ApiError && error.code === behindCode) return updateHead(context, head, asked.asked);
-    await transaction(context.db, (tx) => setState(context, tx, head, asked.from, ["merging"]));
+    const sha = asked.asked.pullRequest.sha;
+    // GitHub's answers that only time fixes leave it waiting, saying for what.
+    const reason =
+      error instanceof MergeabilityUnknown
+        ? waitReasons.mergeability(sha)
+        : error instanceof ApiError && error.code === "checks_pending"
+          ? waitReasons.unknownCommit(sha)
+          : null;
+    await transaction(context.db, async (tx) => {
+      if (await setState(context, tx, head, asked.from, ["merging"])) await setReason(context, tx, head, reason, [asked.from]);
+    });
     if (error instanceof ConflictingPullRequest) await stepAside(context, head, asked.asked, error);
     else if (error instanceof GitHubRefusedMerge) await handOver(context, head, error);
     else if (!(error instanceof ApiError)) throw error;
@@ -742,7 +789,7 @@ async function stepAside(context: Context, head: Head, asked: AskedMerge, confli
     const now = context.clock.now();
     await tx.query(
       `update merge_queue set state = 'resolving-conflict', aside = true, conflict_count = conflict_count + 1,
-         failure_count = 0, failure_code = null, failure_message = null,
+         failure_count = 0, failure_code = null, failure_message = null, reason = null, reason_sha = null,
          conflict_merged_pull_request_id = $2, conflict_base_sha = $3, conflict_at = $4, updated_from_sha = $5
        where pull_request_id = $1`,
       [head.pullRequestId, merge?.id ?? null, conflict.base.sha, now, asked.pullRequest.sha],
@@ -798,11 +845,14 @@ async function rejoin(context: Context, entry: Head): Promise<void> {
       }
       return;
     }
-    if (await pendingCheckOn(tx, pullRequest.repositoryId, pullRequest.sha)) return;
+    if (await pendingCheckOn(tx, pullRequest.repositoryId, pullRequest.sha)) {
+      await setReason(context, tx, entry, waitReasons.checksPending(pullRequest.sha), ["waiting-for-checks"]);
+      return;
+    }
     // At the front: ahead of every entry waiting in its queue, behind none but one Cronk is acting on, which sorts first.
     await tx.query(
       `update merge_queue set aside = false, state = 'queued', updated_from_sha = null,
-         failure_count = 0, failure_code = null, failure_message = null,
+         failure_count = 0, failure_code = null, failure_message = null, reason = null, reason_sha = null,
          seq = coalesce((select min(other.seq) - 1 from merge_queue other join pull_requests other_pr on other_pr.id = other.pull_request_id
            where other.pull_request_id <> $1 and not other.aside and other.state = 'queued'
              and other_pr.repository_id = $2 and coalesce(other_pr.base_branch, '') = coalesce($3, '')), seq)

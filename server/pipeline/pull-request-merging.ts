@@ -170,6 +170,13 @@ export class ConflictingPullRequest extends ApiError {
   }
 }
 
+/** GitHub's answer that it is still working out whether the Pull Request can be merged, so it may merge on a later try. */
+export class MergeabilityUnknown extends ApiError {
+  constructor(message: string) {
+    super(409, "not_mergeable", message, { rule: rules.mergeable, advice: "Wait a minute, then merge again." });
+  }
+}
+
 /** What the marker on a Pull Request asked for, held until Cronk records the merge or GitHub refuses it. */
 interface MergeAsked {
   actor: MergeActor;
@@ -296,7 +303,7 @@ async function askGitHub(context: Context, { pullRequest, advice }: AskedMerge, 
     throw unknownCommit(name);
   }
   if (onGitHub.mergeable === null) {
-    throw notMergeable(`GitHub is still working out whether ${name} can be merged.`, "Wait a minute, then merge again.");
+    throw new MergeabilityUnknown(`GitHub is still working out whether ${name} can be merged.`);
   }
   if (!onGitHub.mergeable) {
     const base = onGitHub.base as { ref?: unknown; sha?: unknown } | undefined;
