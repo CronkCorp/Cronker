@@ -11,6 +11,7 @@ import { checkMachine } from "./preflight.js";
 import { asker } from "./prompt.js";
 import { runDaemon, stateDirOf } from "./run.js";
 import { install, uninstall } from "./service.js";
+import { stamped } from "./stamp.js";
 import { status } from "./status.js";
 import { daemonVersion } from "./version.js";
 
@@ -83,14 +84,21 @@ async function ready(print: (line: string) => void): Promise<boolean> {
   return problems.length === 0;
 }
 
+/**
+ * Every line the commands print is led by the local time (see `stamp.ts`): what a Run's log shows by when its event
+ * happened, anything else by when it is printed. Left plain: the usage, the version, and `logs --raw`'s JSONL, which
+ * stays as Claude Code or OpenCode wrote it, for piping into `jq`.
+ */
+const print = stamped((line) => console.log(line));
+const warn = stamped((line) => console.error(line));
+
 async function main(args: string[]): Promise<number> {
-  const print = (line: string) => console.log(line);
   const [command, ...rest] = args;
   switch (command) {
     case "login": {
       const [url] = rest;
       if (!url) {
-        console.error("Give the Cronk's address: cronk-runner login https://cronk.example.com");
+        warn("Give the Cronk's address: cronk-runner login https://cronk.example.com");
         return 2;
       }
       await login(url, { configPath: configPath(), print });
@@ -116,7 +124,7 @@ async function main(args: string[]): Promise<number> {
       return uninstall({ home: homedir(), print });
     case "run": {
       // Exiting with a failure lets the service manager show it, and restart it a little later.
-      if (!(await ready((line) => console.error(line)))) return 1;
+      if (!(await ready(warn))) return 1;
       const daemon = runDaemon({ configPath: configPath(), print });
       await new Promise<void>((resolve) => {
         const stop = () => void daemon.stop().then(resolve);
@@ -133,7 +141,7 @@ async function main(args: string[]): Promise<number> {
         console.error(usage);
         return 2;
       }
-      const note = (line: string) => console.error(line);
+      const note = warn;
       if (flags.has("--daemon")) return followDaemonLog(homedir(), note);
       const abort = new AbortController();
       process.once("SIGINT", () => abort.abort());
@@ -141,7 +149,7 @@ async function main(args: string[]): Promise<number> {
       const options = {
         historyDir: historyDirOf(stateDirOf(configPath())),
         env: process.env,
-        print,
+        print: flags.has("--raw") ? (line: string) => console.log(line) : print,
         note,
         raw: flags.has("--raw"),
         signal: abort.signal,
@@ -167,7 +175,7 @@ async function main(args: string[]): Promise<number> {
     }
     case "--version":
     case "-v":
-      print(daemonVersion);
+      console.log(daemonVersion);
       return 0;
     default:
       console.error(usage);
@@ -180,7 +188,7 @@ async function main(args: string[]): Promise<number> {
 main(process.argv.slice(2)).then(
   (code) => process.exit(code),
   (error: unknown) => {
-    console.error((error as Error).message);
+    warn((error as Error).message);
     process.exit(1);
   },
 );
