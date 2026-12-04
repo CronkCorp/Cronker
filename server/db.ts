@@ -27,9 +27,13 @@ export function reportDroppedConnection(error: Error): void {
  * A pool of connections to Cronk's database. When Postgres drops a connection while it sits idle in the pool (a
  * restart, a failover, `pg_terminate_backend`, a proxy's idle timeout), the pool lets it go and opens a new one on
  * next use; `onIdleError` hears of it. Without a listener the pool's `error` event would end the process.
+ *
+ * Its connections turn Postgres's JIT compilation off. Access checks and Ticket columns make Cronk's queries large
+ * subquery trees over small tables, so the planner's cost estimates pass JIT's thresholds and compiling took seconds
+ * per query (the Inbox's main query: 8 to 15 s compiling, 36 ms without), filling the pool until every request waited.
  */
 export function createPool(connectionString: string, onIdleError: (error: Error) => void = reportDroppedConnection): pg.Pool {
-  const pool = new pg.Pool({ connectionString });
+  const pool = new pg.Pool({ connectionString, options: "-c jit=off" });
   pool.on("error", onIdleError);
   return pool;
 }
